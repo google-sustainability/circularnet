@@ -1,0 +1,231 @@
+# Copyright 2026 Google LLC.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# PET bottle grading pipeline - base config (site-specific differences go in calibration overlays).
+# Paths are relative to the package root (run commands from there).
+# Input/output folders are normally given on the command line (--input-dir / --output-dir).
+# Frame sampling comes from calibrate.py: pass its calibration_overlay.yaml with --overlay.
+
+# ---------------------------------------------------------
+# PET Bottle Grade Detection Pipeline Configuration
+# ---------------------------------------------------------
+paths:
+  input_image_directory: "input/"
+  output_root_directory: "output/"
+  # Output subfolders below are created INSIDE each per-subfolder result directory.
+  output_frame_subfolder: "tracked_frames"
+  output_video_filename: "tracked_output.mp4"
+  track_grid_subfolder: "track_grids_by_category"
+
+
+models:
+  # Stage-1 detector: 'rfdetr' (CircularNet, trained on 50 waste-material classes).
+  detector: "rfdetr"
+
+  rfdetr:
+    checkpoint_path: "models/rfdetr_checkpoint_best_total.pth"
+    device: "cuda"
+    # 0.3 (was 0.5): on dense mixed production footage most 0.3-0.5 boxes are real
+    # missed bottles (+8 boxes/frame); on sparse sorted batches it changes nothing (375 vs 373
+    # tracks, same grade accuracy). 0.2 LOSES bottles (jars 64 -> 50): low-score multi-object boxes
+    # make the containment filter drop the real ones inside them.
+    predict_threshold: 0.3
+    model_class: "RFDETRSegPreview"
+    resolution: 432
+    # Empty keeps every detection above the threshold; CircularNet's class verdict
+    # is not consumed — DINOv3 does the grading.
+    candidate_classes: []
+    merge_contained: false
+
+  dinov3:
+    repo_dir: "code/dinov3"
+    checkpoint_path: "models/dinov3_grading_6sep2026.pth"
+    model_name: "dinov3_vitl16"
+    inference_image_size: 256
+    classification_batch_size: 32
+    # Standard ImageNet normalization means and standard deviations
+    image_mean: [0.485, 0.456, 0.406]
+    image_std: [0.229, 0.224, 0.225]
+
+
+# The complete list of target classes in exact label-index order.
+classes:
+  - 'brown_bottles_grade3'
+  - 'clean_PET_cold_drink_bottles_with_label_cap_ring_grade1'
+  - 'clean_PET_cold_drink_bottles_without_label_cap_ring_grade1'
+  - 'clean_PET_mango_juice_bottles_without_label_cap_ring_grade1'
+  - 'clean_PET_water_bottles_with_label_cap_ring_grade1'
+  - 'clean_PET_water_bottles_without_label_cap_ring_grade1'
+  - 'clean_jars_grade1'
+  - 'clean_liquor_bottles_without_label_cap_ring_grade1'
+  - 'coloured_PET_bottles_grade3'
+  - 'dirt_PET_cold_drink_bottles_with_label_cap_ring_grade3'
+  - 'dirt_PET_cold_drink_bottles_without_label_cap_ring_grade3'
+  - 'dirt_PET_mango_juice_bottles_without_label_cap_ring_grade3'
+  - 'dirt_PET_water_bottles_with_label_cap_ring_grade3'
+  - 'dirt_PET_water_bottles_without_label_cap_ring_grade3'
+  - 'dirt_jars_grade3'
+  - 'dirt_liquor_bottles_without_label_cap_ring_grade3'
+  - 'full_sleeved_bottles_grade3'
+  - 'green_bottles_grade3'
+  - 'liquor_bottles_with_label_cap_ring_grade3'
+  - 'non_food_bottles_grade3'
+  - 'partially_sleeved_mango_juice_bottles_with_label_cap_ring_grade3'
+
+# ---------------------------------------------------------
+# Optional grouping of fine-grained classes into broader categories.
+# When enable=true, every class above MUST appear in exactly one category
+# (validated at config-load time). When enable=false, the 'mapping' is
+# ignored and per-category reporting / nested folders are skipped.
+# ---------------------------------------------------------
+collapsed_categories:
+  enable: true
+  mapping:
+    accepted:
+      - 'clean_PET_cold_drink_bottles_with_label_cap_ring_grade1'
+      - 'clean_PET_cold_drink_bottles_without_label_cap_ring_grade1'
+      - 'clean_PET_mango_juice_bottles_without_label_cap_ring_grade1'
+      - 'clean_PET_water_bottles_with_label_cap_ring_grade1'
+      - 'clean_PET_water_bottles_without_label_cap_ring_grade1'
+      - 'clean_jars_grade1'
+      - 'clean_liquor_bottles_without_label_cap_ring_grade1'
+    rejected:
+      - 'brown_bottles_grade3'
+      - 'coloured_PET_bottles_grade3'
+      - 'dirt_PET_cold_drink_bottles_with_label_cap_ring_grade3'
+      - 'dirt_PET_cold_drink_bottles_without_label_cap_ring_grade3'
+      - 'dirt_PET_mango_juice_bottles_without_label_cap_ring_grade3'
+      - 'dirt_PET_water_bottles_with_label_cap_ring_grade3'
+      - 'dirt_PET_water_bottles_without_label_cap_ring_grade3'
+      - 'dirt_jars_grade3'
+      - 'dirt_liquor_bottles_without_label_cap_ring_grade3'
+      - 'full_sleeved_bottles_grade3'
+      - 'green_bottles_grade3'
+      - 'liquor_bottles_with_label_cap_ring_grade3'
+      - 'non_food_bottles_grade3'
+      - 'partially_sleeved_mango_juice_bottles_with_label_cap_ring_grade3'
+
+
+detection:
+  active_prompt: "bottles and containers"
+  # Background threads decoding upcoming frames while the GPU works. Measured
+  # ~1.10x (sparse) / 1.05x (dense) with BIT-IDENTICAL output — it changes only when
+  # a frame is decoded, never the pixels. 2 beat 4 and 8, which contend with the
+  # main thread. 0 restores the fully serial path.
+  prefetch_workers: 2
+  # Process only every Nth captured frame. Cuts the FIXED per-frame cost (detector +
+  # decode), and it DOES reach ByteTrack: skipped frames widen the gap it must bridge.
+  # Dense 5 fps capture: 2 -> 1.87x, 7 of 185 tracks lost; 3 -> 3.16x, 18 lost.
+  # 1 = every frame.
+  frame_stride: 4
+  image_file_extensions: ["*.png", "*.jpg", "*.jpeg"]
+  configs:
+    "bottles and containers":
+      confidence_threshold: 0.5
+      score_threshold: 0.20
+      # Ratio above which a smaller mask is removed if inside a larger mask
+      containment_threshold: 0.98
+      # Box geometry instead of full-res mask intersection. The mask filter removed
+      # 1 detection in 1,597 on dense data (one frame in 110) for 8.35 ms/frame;
+      # box does the same job for 1.86 ms. Bottles are convex and cannot nest.
+      containment_mode: "box"
+      max_short_side: 1024
+      crop_size: [256, 256]
+      # Pixel buffer added around tight bounding boxes
+      crop_buffer_pixels: 5
+    "packets":
+      confidence_threshold: 0.3
+      score_threshold: 0.0
+      containment_threshold: 0.98
+      # Box geometry instead of full-res mask intersection. The mask filter removed
+      # 1 detection in 1,597 on dense data (one frame in 110) for 8.35 ms/frame;
+      # box does the same job for 1.86 ms. Bottles are convex and cannot nest.
+      containment_mode: "box"
+      # Specific to packets: overlaps > 0.7 trigger box merging
+      merge_overlap_threshold: 0.7
+      max_short_side: 1024
+      crop_size: [256, 256]
+      crop_buffer_pixels: 5
+
+
+tracking:
+  # Set to false when input images are independent (not consecutive video
+  # frames). When false, ByteTrack is bypassed entirely and every detection
+  # in every frame is assigned a fresh sequential ID. The two ByteTrack
+  # parameters below are ignored in that mode, and the per-subfolder summary
+  # block is skipped.
+  enable: true
+  bytetrack_minimum_iou_threshold: 0.1
+  bytetrack_minimum_consecutive_frames: 2
+  # Crop sampling. Runs AFTER ByteTrack, so track IDs are unaffected; only the vote changes.
+  # extraction_stride counts PROCESSED frames, so it compounds with frame_stride.
+  # max_classified_per_track picks K crops spread over the middle half of each track
+  # (endpoint crops catch bottles entering/leaving frame and are the worst samples).
+  # Dense benchmark capture: stride 4 + K 3 -> 2.37x at 96.2% grade agreement with the full vote.
+  # Combined, same sweep (frame / extraction / K):
+  #   2/2/3 -> 211 ms/frame, 3.39x, 7 tracks lost   (95% uptime at a 200 ms capture interval)
+  #   3/2/3 -> 160 ms/frame, 4.47x, 18 tracks lost  (continuous at 200 ms)
+  # 1 and 0 = extract and classify every crop.
+  extraction_stride: 1
+  max_classified_per_track: 3
+  # Track in BELT coordinates: measure the belt shift per processed frame (phase correlation)
+  # and shift boxes into belt coordinates for ByteTrack only; original boxes are restored after.
+  # Needed for frame_stride on fast belts — at 5 fps with stride 3: 47% of box pairs fail to match
+  # in image coordinates, vs. 1.8% in belt coordinates. Costs ~10 ms/frame.
+  belt_motion_compensation: false
+  # How classifier crops are cut. "roi" (live): frame copied once, mask holes filled on the box
+  # region only — 4.4x cheaper per crop, identical output on 8,955 checked ballots.
+  # "lazy": capture raw regions, finish only the crops actually classified —
+  # a further ~7% with max_classified_per_track, for ~16% more peak memory; pointless without
+  # sampling. "full_frame": original per-detection whole-frame copy + fill.
+  crop_extraction: "roi"
+  # Prune each finished track to the crops it will classify (identical ballots; bounds memory
+  # by live tracks instead of session length). false = hold every crop until the folder ends.
+  release_finished_tracks: true
+  # When true, classifies sampled crops progressively during tracking so live UI overlays
+  # and hardware-bracketed batch counters receive immediate per-bottle verdicts, and evicts
+  # finished tracks from RAM as soon as they expire.
+  online_classification: true
+  # Minimum distance in pixels from image borders for a detection box to count as an
+  # unclipped interior sighting during progressive online classification.
+  edge_margin_pixels: 15
+  # Minimum processed frames between consecutive interior crops classified for a track
+  # in online mode, spreading the K=max_classified_per_track samples across the belt.
+  online_sample_interval_frames: 3
+
+
+visualization:
+  # ---------------------------------------------------------------------------
+  # Output Toggles
+  # Disable these to save disk space and drastically speed up processing time.
+  # ---------------------------------------------------------------------------
+  # If true, creates the folder specified in `output_frame_subfolder` (e.g., "tracked_frames/")
+  # inside each per-subfolder result directory and saves individual annotated PNGs.
+  save_frames: false
+  # If true, creates the MP4 file specified in `output_video_filename`
+  # (e.g., "tracked_output.mp4") inside each per-subfolder result directory.
+  save_video: false
+  # If true, creates the folder specified in `track_grid_subfolder` inside each
+  # per-subfolder result directory, with nested subfolders by category and class.
+  save_track_grids: false
+  # ---------------------------------------------------------------------------
+  # Render Settings
+  # ---------------------------------------------------------------------------
+  output_video_fps: 1
+  show_confidence_in_labels: true
+  # ImageNet mean used for crop backgrounds to match DINOv3 expectations
+  background_blend_color_rgb: [124, 116, 104]
+  track_grid_columns_per_row: 5
+  track_grid_thumbnail_size_inches: 3
+  track_grid_dpi: 150

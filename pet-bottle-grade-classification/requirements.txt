@@ -15,7 +15,7 @@
 # Versions validated on the development box: x86_64, Python 3.10.17, CUDA 12.4, NVIDIA T4.
 # On Jetson (aarch64), install torch/torchvision from NVIDIA's JetPack wheels for the device's
 # JetPack version instead of the pins below; keep the other packages at these versions where possible.
-torch==2.5.1
+torch==2.13.0
 torchvision==0.20.1
 rfdetr==1.6.1
 supervision==0.30.0
